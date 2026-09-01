@@ -62,42 +62,87 @@ fn run(cli: Cli) -> Result<()> {
         _ => {}
     }
 
-    // Everything else operates on one open light.
+    // Everything else operates on the open lights. With no --serial this is
+    // every connected light; with --serial it's the single matching one.
     let litra = Litra::new()?;
-    let handle = light::open(&litra, cli.serial.as_deref())?;
+    let handles = light::open_all(&litra, cli.serial.as_deref());
+    if handles.is_empty() {
+        return Err(no_light_error(cli.serial.as_deref()));
+    }
 
     match cli.command {
         Command::On => {
-            handle.set_on(true)?;
-            println!("Light on.");
+            for handle in &handles {
+                handle.set_on(true)?;
+            }
+            println!("{}", lights_msg(&handles, "on"));
         }
         Command::Off => {
-            handle.set_on(false)?;
-            println!("Light off.");
+            for handle in &handles {
+                handle.set_on(false)?;
+            }
+            println!("{}", lights_msg(&handles, "off"));
         }
         Command::Toggle => {
-            let now = !handle.is_on()?;
-            handle.set_on(now)?;
-            println!("Light {}.", if now { "on" } else { "off" });
+            for handle in &handles {
+                let now = !handle.is_on()?;
+                handle.set_on(now)?;
+                println!("Light {}.", if now { "on" } else { "off" });
+            }
         }
         Command::Brightness { value, lumen } => {
+            for handle in &handles {
+                if lumen {
+                    handle.set_brightness_in_lumen(value)?;
+                } else {
+                    light::set_brightness_percent(handle, value)?;
+                }
+            }
             if lumen {
-                handle.set_brightness_in_lumen(value)?;
                 println!("Brightness set to {value} lumen.");
             } else {
-                light::set_brightness_percent(&handle, value)?;
                 println!("Brightness set to {}%.", value.min(100));
             }
         }
         Command::Temperature { kelvin } => {
-            handle.set_temperature_in_kelvin(kelvin)?;
+            for handle in &handles {
+                handle.set_temperature_in_kelvin(kelvin)?;
+            }
             println!("Color temperature set to {kelvin}K.");
         }
-        Command::Status => print_status(&handle)?,
+        Command::Status => {
+            for (i, handle) in handles.iter().enumerate() {
+                if i > 0 {
+                    println!();
+                }
+                print_status(handle)?;
+            }
+        }
         Command::Watch(_) | Command::Service { .. } | Command::Devices => unreachable!(),
     }
 
     Ok(())
+}
+
+/// Concise confirmation line that reads naturally for one or several lights.
+fn lights_msg(handles: &[litra::DeviceHandle], state: &str) -> String {
+    if handles.len() == 1 {
+        format!("Light {state}.")
+    } else {
+        format!("{} lights {state}.", handles.len())
+    }
+}
+
+/// The error shown when no light matched the selection.
+fn no_light_error(serial: Option<&str>) -> anyhow::Error {
+    match serial {
+        Some(want) => anyhow::anyhow!(
+            "No Litra light with serial '{want}' found. Run `litra-studio devices` to list them."
+        ),
+        None => anyhow::anyhow!(
+            "No Litra light found. Is it plugged in? Run `litra-studio devices` to check."
+        ),
+    }
 }
 
 fn print_status(handle: &litra::DeviceHandle) -> Result<()> {
@@ -129,7 +174,7 @@ fn show_devices(serial: Option<&str>) -> Result<()> {
         match device.open(&litra) {
             Ok(handle) => {
                 let sn = handle.serial_number().ok().flatten().unwrap_or_default();
-                let selected = serial.map_or(false, |s| s == sn);
+                let selected = serial.is_some_and(|s| s == sn);
                 let on = handle
                     .is_on()
                     .map(|b| if b { "on" } else { "off" })

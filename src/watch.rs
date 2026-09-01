@@ -1,6 +1,6 @@
 //! Foreground watcher that makes the light follow the webcam.
 
-use anyhow::Result;
+use anyhow::{anyhow, Result};
 use litra::Litra;
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::Arc;
@@ -75,18 +75,24 @@ pub fn run(cfg: WatchConfig) -> Result<()> {
     Ok(())
 }
 
-/// Open the light fresh on each transition so the watcher tolerates the light
-/// being unplugged and reconnected while running.
+/// Open the lights fresh on each transition so the watcher tolerates a light
+/// being unplugged and reconnected while running. Drives every connected light
+/// (or the one matching `serial`) so multiple lights follow the webcam together.
 fn apply(cfg: &WatchConfig, on: bool) -> Result<()> {
     let litra = Litra::new()?;
-    let handle = light::open(&litra, cfg.serial.as_deref())?;
-    handle.set_on(on)?;
-    if on {
-        if let Some(b) = cfg.brightness {
-            light::set_brightness_percent(&handle, b)?;
-        }
-        if let Some(t) = cfg.temperature {
-            handle.set_temperature_in_kelvin(t)?;
+    let handles = light::open_all(&litra, cfg.serial.as_deref());
+    if handles.is_empty() {
+        return Err(anyhow!("no Litra light found"));
+    }
+    for handle in &handles {
+        handle.set_on(on)?;
+        if on {
+            if let Some(b) = cfg.brightness {
+                light::set_brightness_percent(handle, b)?;
+            }
+            if let Some(t) = cfg.temperature {
+                handle.set_temperature_in_kelvin(t)?;
+            }
         }
     }
     Ok(())
