@@ -1,33 +1,21 @@
 //! Thin wrapper over the `litra` crate for selecting and driving the light.
 
-use anyhow::{anyhow, Result};
+use anyhow::Result;
 use litra::{DeviceHandle, Litra};
 
-/// Open the light. With `serial` set, opens that specific device; otherwise the
-/// first connected Litra found.
-pub fn open(litra: &Litra, serial: Option<&str>) -> Result<DeviceHandle> {
-    for device in litra.get_connected_devices() {
-        let handle = match device.open(litra) {
-            Ok(h) => h,
-            Err(_) => continue,
-        };
-        match serial {
-            Some(want) => {
-                if handle.serial_number().ok().flatten().as_deref() == Some(want) {
-                    return Ok(handle);
-                }
-            }
-            None => return Ok(handle),
-        }
-    }
-    match serial {
-        Some(want) => Err(anyhow!(
-            "No Litra light with serial '{want}' found. Run `litra-studio devices` to list them."
-        )),
-        None => Err(anyhow!(
-            "No Litra light found. Is it plugged in? Run `litra-studio devices` to check."
-        )),
-    }
+/// Open every connected Litra light. With `serial` set, only the one matching
+/// it (0 or 1 devices); otherwise all of them. Useful when you have more than
+/// one light (e.g. a home and an office key light) and want them all to follow
+/// the webcam.
+pub fn open_all(litra: &Litra, serial: Option<&str>) -> Vec<DeviceHandle> {
+    litra
+        .get_connected_devices()
+        .filter_map(|device| device.open(litra).ok())
+        .filter(|handle| match serial {
+            Some(want) => handle.serial_number().ok().flatten().as_deref() == Some(want),
+            None => true,
+        })
+        .collect()
 }
 
 /// Map a 0-100 percentage onto the device's supported lumen range and apply it.
