@@ -2,6 +2,7 @@
 
 use anyhow::Result;
 use litra::{DeviceHandle, Litra};
+use std::collections::HashSet;
 
 /// Open every connected Litra light. With `serial` set, only the one matching
 /// it (0 or 1 devices); otherwise all of them. Useful when you have more than
@@ -15,6 +16,21 @@ pub fn open_all(litra: &Litra, serial: Option<&str>) -> Vec<DeviceHandle> {
             Some(want) => handle.serial_number().ok().flatten().as_deref() == Some(want),
             None => true,
         })
+        .collect()
+}
+
+/// Serial numbers of the currently connected lights (honouring `serial` as a
+/// filter). Lights that don't report a serial are omitted — we can only track
+/// hot-plug for ones we can identify. Opening a light to read its serial does
+/// not change its state, so this is safe to poll. Returns an empty set if the
+/// HID context can't be created (e.g. transiently during device churn).
+pub fn connected_serials(serial: Option<&str>) -> HashSet<String> {
+    let Ok(litra) = Litra::new() else {
+        return HashSet::new();
+    };
+    open_all(&litra, serial)
+        .iter()
+        .filter_map(|h| h.serial_number().ok().flatten())
         .collect()
 }
 

@@ -91,6 +91,17 @@ If a call is already in progress when `watch` starts, it turns the light on
 immediately. It never forces the light *off* at startup — only a real
 camera-off event does that.
 
+`watch` keeps the light in sync with the camera even as hardware comes and
+goes, which matters when you move between desks (e.g. office ↔ home):
+
+- If the camera turns on before a light is connected — just moved, or woke from
+  sleep — it keeps retrying and turns the light on as soon as one appears,
+  instead of giving up after the first try.
+- If you plug in a *different* light while the camera is already running, it
+  gets switched on to match within a couple of seconds.
+- Your own manual on/off between those events is left alone, so you can still
+  override the light during a call.
+
 ## Run it automatically in the background
 
 Install a launchd LaunchAgent that runs `watch` at login:
