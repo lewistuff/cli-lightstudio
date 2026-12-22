@@ -95,10 +95,10 @@ camera-off event does that.
 goes, which matters when you move between desks (e.g. office ↔ home):
 
 - If the camera turns on before a light is connected — just moved, or woke from
-  sleep — it keeps retrying and turns the light on as soon as one appears,
-  instead of giving up after the first try.
-- If you plug in a *different* light while the camera is already running, it
-  gets switched on to match within a couple of seconds.
+  sleep — it waits with zero polling and turns the light on as soon as IOKit
+  reports a matching light connecting.
+- If you plug in a *different* light while the camera is already running, the
+  IOKit hot-plug callback switches it on immediately to match.
 - Your own manual on/off between those events is left alone, so you can still
   override the light during a call.
 
@@ -132,6 +132,39 @@ Logs go to `~/Library/Logs/litra-studio.log`.
   true whenever *any* app is streaming from a camera (Zoom, FaceTime, Meet,
   Photo Booth, etc.). Virtual cameras (e.g. OBS) count as cameras too — use
   `--camera` to scope to your physical webcam if that matters.
+
+## Performance & design constraints
+
+The background `watch` agent is designed to sit idle at near-zero cost. When
+changing it, preserve these targets and invariants:
+
+- **Target budget:** ~4 MB flat physical footprint, `0.0%` idle CPU, `0` idle
+  wakeups/sec, and `0` leaked bytes.
+- **Zero polling:** block in `CFRunLoopRun()`; react only to CoreMediaIO
+  property listeners and `IOHIDManager` matching/removal callbacks (no sleep
+  loops or periodic HID re-scans).
+- **Scoped HID matching:** keep `litra`/`hidapi` removed and do not do broad
+  `hid_enumerate(0, 0)` scans. `IOHIDManager` must match strictly on Logitech
+  `VendorID` (`0x046d`), supported `ProductID`s, and `DeviceUsagePage`
+  (`0xff43` — not `PrimaryUsagePage`, which is `12` on Litra Glow).
+- **Drain autorelease pools:** wrap every IOKit/CoreMediaIO callback running on
+  the raw `CFRunLoop` thread in `cf::autoreleasepool`
+  (`objc_autoreleasePoolPush`/`Pop`) so macOS Objective-C objects never leak.
+- **Thread-safe CMIO callbacks:** CoreMediaIO invokes
+  `CMIOObjectPropertyListenerProc` on a background thread. Keep it
+  allocation-free and marshal work onto the main `CFRunLoop` via
+  `CFRunLoopSource`.
+- **No reader threads:** only attach an input report callback on a private
+  `CFRunLoopMode` for one-shot reads (`status`, `toggle`, `devices`).
+
+Verify the running agent after changes:
+
+```sh
+PID=$(launchctl list | awk '/com\.litra-studio\.autotoggle/{print $1}')
+top -l 3 -s 5 -pid "$PID" -stats pid,command,cpu,time,th,mem,idlew,csw,power
+vmmap -summary "$PID" | grep "Physical footprint"
+leaks "$PID"
+```
 
 ## How it fits together
 
