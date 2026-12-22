@@ -1,4 +1,5 @@
 mod camera;
+mod cf;
 mod cli;
 mod light;
 mod service;
@@ -6,9 +7,9 @@ mod watch;
 
 use anyhow::Result;
 use clap::Parser;
-use litra::Litra;
 
 use cli::{Cli, Command};
+use light::{HidManager, LitraDevice};
 use watch::WatchConfig;
 
 fn main() {
@@ -49,7 +50,6 @@ fn run(cli: Cli) -> Result<()> {
                 camera_filter: args.camera,
                 brightness: args.brightness,
                 temperature: args.temperature,
-                interval_ms: args.interval,
                 auto_off: !args.no_off,
             });
         }
@@ -64,68 +64,70 @@ fn run(cli: Cli) -> Result<()> {
 
     // Everything else operates on the open lights. With no --serial this is
     // every connected light; with --serial it's the single matching one.
-    let litra = Litra::new()?;
-    let handles = light::open_all(&litra, cli.serial.as_deref());
-    if handles.is_empty() {
-        return Err(no_light_error(cli.serial.as_deref()));
-    }
+    cf::autoreleasepool(|| {
+        let mgr = HidManager::new()?;
+        let handles = mgr.devices(cli.serial.as_deref());
+        if handles.is_empty() {
+            return Err(no_light_error(cli.serial.as_deref()));
+        }
 
-    match cli.command {
-        Command::On => {
-            for handle in &handles {
-                handle.set_on(true)?;
+        match cli.command {
+            Command::On => {
+                for handle in &handles {
+                    handle.set_on(true)?;
+                }
+                println!("{}", lights_msg(&handles, "on"));
             }
-            println!("{}", lights_msg(&handles, "on"));
-        }
-        Command::Off => {
-            for handle in &handles {
-                handle.set_on(false)?;
+            Command::Off => {
+                for handle in &handles {
+                    handle.set_on(false)?;
+                }
+                println!("{}", lights_msg(&handles, "off"));
             }
-            println!("{}", lights_msg(&handles, "off"));
-        }
-        Command::Toggle => {
-            for handle in &handles {
-                let now = !handle.is_on()?;
-                handle.set_on(now)?;
-                println!("Light {}.", if now { "on" } else { "off" });
+            Command::Toggle => {
+                for handle in &handles {
+                    let now = !handle.is_on()?;
+                    handle.set_on(now)?;
+                    println!("Light {}.", if now { "on" } else { "off" });
+                }
             }
-        }
-        Command::Brightness { value, lumen } => {
-            for handle in &handles {
+            Command::Brightness { value, lumen } => {
+                for handle in &handles {
+                    if lumen {
+                        handle.set_brightness_in_lumen(value)?;
+                    } else {
+                        handle.set_brightness_percent(value)?;
+                    }
+                }
                 if lumen {
-                    handle.set_brightness_in_lumen(value)?;
+                    println!("Brightness set to {value} lumen.");
                 } else {
-                    light::set_brightness_percent(handle, value)?;
+                    println!("Brightness set to {}%.", value.min(100));
                 }
             }
-            if lumen {
-                println!("Brightness set to {value} lumen.");
-            } else {
-                println!("Brightness set to {}%.", value.min(100));
-            }
-        }
-        Command::Temperature { kelvin } => {
-            for handle in &handles {
-                handle.set_temperature_in_kelvin(kelvin)?;
-            }
-            println!("Color temperature set to {kelvin}K.");
-        }
-        Command::Status => {
-            for (i, handle) in handles.iter().enumerate() {
-                if i > 0 {
-                    println!();
+            Command::Temperature { kelvin } => {
+                for handle in &handles {
+                    handle.set_temperature_in_kelvin(kelvin)?;
                 }
-                print_status(handle)?;
+                println!("Color temperature set to {kelvin}K.");
             }
+            Command::Status => {
+                for (i, handle) in handles.iter().enumerate() {
+                    if i > 0 {
+                        println!();
+                    }
+                    print_status(handle)?;
+                }
+            }
+            Command::Watch(_) | Command::Service { .. } | Command::Devices => unreachable!(),
         }
-        Command::Watch(_) | Command::Service { .. } | Command::Devices => unreachable!(),
-    }
 
-    Ok(())
+        Ok(())
+    })
 }
 
 /// Concise confirmation line that reads naturally for one or several lights.
-fn lights_msg(handles: &[litra::DeviceHandle], state: &str) -> String {
+fn lights_msg(handles: &[LitraDevice], state: &str) -> String {
     if handles.len() == 1 {
         format!("Light {state}.")
     } else {
@@ -145,17 +147,17 @@ fn no_light_error(serial: Option<&str>) -> anyhow::Error {
     }
 }
 
-fn print_status(handle: &litra::DeviceHandle) -> Result<()> {
+fn print_status(handle: &LitraDevice) -> Result<()> {
     let on = handle.is_on()?;
     println!("Device:      {}", handle.device_type());
-    if let Ok(Some(sn)) = handle.serial_number() {
+    if let Some(sn) = handle.serial_number() {
         println!("Serial:      {sn}");
     }
     println!("Power:       {}", if on { "on" } else { "off" });
     if let Ok(lumen) = handle.brightness_in_lumen() {
         println!(
             "Brightness:  {lumen} lumen (~{}%)",
-            light::brightness_to_percent(handle, lumen)
+            handle.brightness_to_percent(lumen)
         );
     }
     if let Ok(k) = handle.temperature_in_kelvin() {
@@ -165,47 +167,43 @@ fn print_status(handle: &litra::DeviceHandle) -> Result<()> {
 }
 
 fn show_devices(serial: Option<&str>) -> Result<()> {
-    println!("Litra lights:");
-    let litra = Litra::new()?;
-    let mut found = false;
-    for device in litra.get_connected_devices() {
-        found = true;
-        let kind = device.device_type();
-        match device.open(&litra) {
-            Ok(handle) => {
-                let sn = handle.serial_number().ok().flatten().unwrap_or_default();
-                let selected = serial.is_some_and(|s| s == sn);
-                let on = handle
-                    .is_on()
-                    .map(|b| if b { "on" } else { "off" })
-                    .unwrap_or("?");
-                println!(
-                    "  - {kind}  serial={sn}  ({on}){}",
-                    if selected { "  <- selected" } else { "" }
-                );
-            }
-            Err(e) => println!("  - {kind}  (could not open: {e})"),
+    cf::autoreleasepool(|| {
+        println!("Litra lights:");
+        let mgr = HidManager::new()?;
+        let devs = mgr.devices(None);
+        if devs.is_empty() {
+            println!("  (none found)");
         }
-    }
-    if !found {
-        println!("  (none found)");
-    }
+        for dev in &devs {
+            let kind = dev.device_type();
+            let sn = dev.serial_number().unwrap_or_default();
+            let selected = serial.is_some_and(|s| s == sn);
+            let on = dev
+                .is_on()
+                .map(|b| if b { "on" } else { "off" })
+                .unwrap_or("?");
+            println!(
+                "  - {kind}  serial={sn}  ({on}){}",
+                if selected { "  <- selected" } else { "" }
+            );
+        }
 
-    println!("\nCameras:");
-    let cams = camera::list_cameras();
-    if cams.is_empty() {
-        println!("  (none found)");
-    }
-    for cam in cams {
-        println!(
-            "  - {}{}",
-            if cam.name.is_empty() {
-                "<unnamed>"
-            } else {
-                &cam.name
-            },
-            if cam.running { "  [RUNNING]" } else { "" }
-        );
-    }
-    Ok(())
+        println!("\nCameras:");
+        let cams = camera::list_cameras();
+        if cams.is_empty() {
+            println!("  (none found)");
+        }
+        for cam in cams {
+            println!(
+                "  - {}{}",
+                if cam.name.is_empty() {
+                    "<unnamed>"
+                } else {
+                    &cam.name
+                },
+                if cam.running { "  [RUNNING]" } else { "" }
+            );
+        }
+        Ok(())
+    })
 }

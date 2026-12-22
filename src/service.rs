@@ -55,8 +55,6 @@ fn watch_args(args: &WatchArgs, serial: &Option<String>) -> Vec<String> {
         out.push("--temperature".into());
         out.push(t.to_string());
     }
-    out.push("--interval".into());
-    out.push(args.interval.to_string());
     if args.no_off {
         out.push("--no-off".into());
     }

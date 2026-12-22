@@ -40,11 +40,11 @@ if ! command -v cargo >/dev/null 2>&1; then
   errors+=("cargo not found — install Rust: curl --proto '=https' --tlsv1.2 -sSf https://sh.rustup.rs | sh")
 fi
 
-# Platform + C toolchain (needed for macOS frameworks and the hidapi C build).
+# Platform + C toolchain (needed to link macOS frameworks).
 if [ "$(uname)" != "Darwin" ]; then
-  errors+=("This tool is macOS-only (it links CoreMediaIO); it will not build on $(uname).")
+  errors+=("This tool is macOS-only (it links CoreMediaIO and IOKit); it will not build on $(uname).")
 elif ! xcode-select -p >/dev/null 2>&1; then
-  errors+=("Xcode Command Line Tools not installed (needed to compile hidapi) — run: xcode-select --install")
+  errors+=("Xcode Command Line Tools not installed (needed to link macOS frameworks) — run: xcode-select --install")
 fi
 
 # Non-fatal: will the installed commands actually be found?

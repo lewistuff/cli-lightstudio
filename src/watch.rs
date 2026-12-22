@@ -1,169 +1,317 @@
-//! Foreground watcher that makes the light follow the webcam.
+//! Event-driven watcher that makes Litra lights follow the webcam.
+//!
+//! Blocks inside `CFRunLoopRun()` with zero polling:
+//! - Camera start/stop & plug/unplug arrive via CoreMediaIO property listeners.
+//! - Litra hot-plug/unplug arrive via a persistent `IOHIDManager` filtered to
+//!   Logitech Litra VID/PID/UsagePage.
+//! - Every callback runs inside an Objective-C autorelease pool so memory stays
+//!   flat indefinitely.
 
-use anyhow::Result;
-use litra::Litra;
-use std::collections::HashSet;
-use std::sync::atomic::{AtomicBool, Ordering};
-use std::sync::Arc;
-use std::time::{Duration, Instant};
+use anyhow::{bail, Result};
+use core::ffi::c_void;
+use std::collections::HashMap;
+use std::io::Write;
+use std::ptr::null;
 
-use crate::{camera, light};
-
-/// Never re-scan connected lights faster than this, even on a fast poll
-/// interval — opening HID devices to read their serials has a small cost and
-/// there's no benefit to doing it many times a second.
-const LIGHT_SCAN_FLOOR: Duration = Duration::from_secs(2);
+use crate::camera::{self, CameraWatcher};
+use crate::cf::{
+    self, CFRelease, CFRetain, CFRunLoopAddSource, CFRunLoopGetCurrent, CFRunLoopRemoveSource,
+    CFRunLoopRun, CFRunLoopRunInMode, CFRunLoopSourceContext, CFRunLoopSourceCreate,
+    CFRunLoopSourceInvalidate, K_CF_RUN_LOOP_RUN_FINISHED, K_CF_RUN_LOOP_RUN_TIMED_OUT,
+    SendRunLoop, kCFRunLoopDefaultMode,
+};
+use crate::light::{HidManager, IOHIDDeviceRef, LitraDevice};
 
 pub struct WatchConfig {
     pub serial: Option<String>,
     pub camera_filter: Option<String>,
     pub brightness: Option<u16>,
     pub temperature: Option<u16>,
-    pub interval_ms: u64,
     /// Turn the light off when the camera stops.
     pub auto_off: bool,
 }
 
-pub fn run(cfg: WatchConfig) -> Result<()> {
-    let running = Arc::new(AtomicBool::new(true));
-    {
-        let r = running.clone();
-        ctrlc::set_handler(move || r.store(false, Ordering::SeqCst))
-            .expect("failed to install Ctrl-C handler");
+struct WatchState {
+    cfg: WatchConfig,
+    /// Camera state reflected onto at least one light (`None` before first sync).
+    applied: Option<bool>,
+    warned_no_light: bool,
+    initializing: bool,
+    lights: HashMap<usize, LitraDevice>,
+    camera_watcher: Option<CameraWatcher>,
+}
+
+impl WatchState {
+    fn apply_device(&self, dev: &LitraDevice, on: bool) -> Result<()> {
+        dev.set_on(on)?;
+        if on {
+            if let Some(b) = self.cfg.brightness {
+                dev.set_brightness_percent(b)?;
+            }
+            if let Some(t) = self.cfg.temperature {
+                dev.set_temperature_in_kelvin(t)?;
+            }
+        }
+        Ok(())
     }
 
+    fn apply_all(&self, on: bool) -> Result<usize> {
+        let mut count = 0usize;
+        for dev in self.lights.values() {
+            self.apply_device(dev, on)?;
+            count += 1;
+        }
+        Ok(count)
+    }
+
+    fn matches_serial(&self, dev: &LitraDevice) -> bool {
+        match &self.cfg.serial {
+            Some(want) => dev.serial_number().as_deref() == Some(want.as_str()),
+            None => true,
+        }
+    }
+
+    fn sync_camera(&mut self) {
+        let cam_on = camera::any_running(self.cfg.camera_filter.as_deref());
+        if Some(cam_on) == self.applied {
+            return;
+        }
+
+        if cam_on {
+            match self.apply_all(true) {
+                Ok(0) => {
+                    if !self.warned_no_light {
+                        println!("camera on, waiting for a light to connect...");
+                        let _ = std::io::stdout().flush();
+                        self.warned_no_light = true;
+                    }
+                }
+                Ok(_) => {
+                    println!(
+                        "camera {} -> light on",
+                        if self.applied.is_none() {
+                            "already on"
+                        } else {
+                            "on "
+                        }
+                    );
+                    let _ = std::io::stdout().flush();
+                    self.applied = Some(true);
+                    self.warned_no_light = false;
+                }
+                Err(e) => eprintln!("camera on, but turning light on failed: {e}"),
+            }
+        } else {
+            // Never force the light off at startup (applied == None).
+            if self.applied == Some(true) {
+                if self.cfg.auto_off {
+                    match self.apply_all(false) {
+                        Ok(_) => println!("camera off -> light off"),
+                        Err(e) => eprintln!("camera off, but turning light off failed: {e}"),
+                    }
+                } else {
+                    println!("camera off (leaving light as-is)");
+                }
+                let _ = std::io::stdout().flush();
+            }
+            self.applied = Some(false);
+            self.warned_no_light = false;
+        }
+    }
+}
+
+unsafe extern "C" fn on_camera_event(info: *mut c_void) {
+    cf::autoreleasepool(|| {
+        let state = unsafe { &mut *(info.cast::<WatchState>()) };
+        let devices_changed = state
+            .camera_watcher
+            .as_ref()
+            .is_some_and(CameraWatcher::take_devices_changed);
+        if devices_changed
+            && let Some(watcher) = state.camera_watcher.as_mut()
+        {
+            watcher.sync_device_listeners();
+        }
+        state.sync_camera();
+    });
+}
+
+unsafe extern "C" fn on_light_matched(
+    context: *mut c_void,
+    _result: i32,
+    _sender: *mut c_void,
+    device: IOHIDDeviceRef,
+) {
+    cf::autoreleasepool(|| {
+        let state = unsafe { &mut *(context.cast::<WatchState>()) };
+        let Some(dev) = LitraDevice::from_raw(device) else {
+            return;
+        };
+        if !state.matches_serial(&dev) {
+            return;
+        }
+        let key = dev.raw_ptr();
+        if state.lights.contains_key(&key) {
+            return;
+        }
+        state.lights.insert(key, dev);
+
+        if state.initializing {
+            return;
+        }
+        let cam_on = camera::any_running(state.cfg.camera_filter.as_deref());
+        if cam_on {
+            let dev = state.lights.get(&key).expect("just inserted");
+            match state.apply_device(dev, true) {
+                Ok(()) => {
+                    if state.applied != Some(true) {
+                        println!(
+                            "camera {} -> light on",
+                            if state.applied.is_none() {
+                                "already on"
+                            } else {
+                                "on "
+                            }
+                        );
+                        state.applied = Some(true);
+                        state.warned_no_light = false;
+                    } else {
+                        println!("new light connected -> light on");
+                    }
+                    let _ = std::io::stdout().flush();
+                }
+                Err(e) => eprintln!("new light connected, but turning it on failed: {e}"),
+            }
+        }
+    });
+}
+
+unsafe extern "C" fn on_light_removed(
+    context: *mut c_void,
+    _result: i32,
+    _sender: *mut c_void,
+    device: IOHIDDeviceRef,
+) {
+    cf::autoreleasepool(|| {
+        let state = unsafe { &mut *(context.cast::<WatchState>()) };
+        state.lights.remove(&(device as usize));
+    });
+}
+
+pub fn run(cfg: WatchConfig) -> Result<()> {
     let scope = cfg
         .camera_filter
         .as_deref()
         .map(|c| format!(" matching \"{c}\""))
         .unwrap_or_default();
-    println!(
-        "litra-studio: watching webcam{scope}; the light will follow. Poll {}ms. Ctrl-C to stop.",
-        cfg.interval_ms
-    );
+    println!("litra-studio: watching webcam{scope} (event-driven). Ctrl-C to stop.");
+    let _ = std::io::stdout().flush();
 
-    let interval = Duration::from_millis(cfg.interval_ms.max(100));
-    let scan_every = interval.max(LIGHT_SCAN_FLOOR);
-    let filter = cfg.camera_filter.clone();
+    let run_loop = unsafe { CFRunLoopGetCurrent() };
+    unsafe { CFRetain(run_loop) };
+    let send_rl = SendRunLoop(run_loop);
+    ctrlc::set_handler(move || {
+        send_rl.stop();
+    })
+    .expect("failed to install signal handler");
 
-    // The camera state we've successfully reflected onto the light(s). `None`
-    // means we haven't driven anything yet (startup). We only advance this once
-    // an apply actually reaches a light, so if the camera turns on before the
-    // light is plugged in (e.g. just moved desks / woke from sleep) we keep
-    // retrying every poll instead of assuming the job is done.
-    let mut applied: Option<bool> = None;
-    // Serials connected as of the last scan, so we can spot a light that gets
-    // plugged in while the camera is already running and sync it on the spot.
-    let mut seen: HashSet<String> = HashSet::new();
-    let mut last_scan = Instant::now();
-    let mut warned_no_light = false;
+    let mut state = Box::new(WatchState {
+        cfg,
+        applied: None,
+        warned_no_light: false,
+        initializing: true,
+        lights: HashMap::new(),
+        camera_watcher: None,
+    });
+    let state_ptr = (&mut *state as *mut WatchState).cast::<c_void>();
 
-    while running.load(Ordering::SeqCst) {
-        let cam_on = camera::any_running(filter.as_deref());
-
-        if Some(cam_on) != applied {
-            // Camera state differs from what the light reflects: (re)sync all lights.
-            if cam_on {
-                match apply(&cfg, true, None) {
-                    Ok((0, _)) => {
-                        // Camera is on but no light is connected yet — hold
-                        // `applied` so we retry until one appears.
-                        if !warned_no_light {
-                            println!("camera on, waiting for a light to connect...");
-                            warned_no_light = true;
-                        }
-                    }
-                    Ok((_, serials)) => {
-                        println!(
-                            "camera {} -> light on",
-                            if applied.is_none() { "already on" } else { "on " }
-                        );
-                        seen = serials;
-                        applied = Some(true);
-                        warned_no_light = false;
-                    }
-                    Err(e) => eprintln!("camera on, but turning light on failed: {e}"),
-                }
-            } else {
-                // Camera off. Only force the light off on a genuine on->off
-                // transition; never at startup (applied == None).
-                if applied == Some(true) {
-                    if cfg.auto_off {
-                        match apply(&cfg, false, None) {
-                            Ok(_) => println!("camera off -> light off"),
-                            Err(e) => eprintln!("camera off, but turning light off failed: {e}"),
-                        }
-                    } else {
-                        println!("camera off (leaving light as-is)");
-                    }
-                }
-                seen = light::connected_serials(cfg.serial.as_deref());
-                applied = Some(false);
-                warned_no_light = false;
-            }
-        } else if last_scan.elapsed() >= scan_every {
-            // Camera state is already reflected. Watch for a newly plugged-in
-            // light and, if the camera is on, bring it on to match. We only
-            // drive lights that just appeared, so manual on/off between events
-            // is left untouched.
-            last_scan = Instant::now();
-            let current = light::connected_serials(cfg.serial.as_deref());
-            if cam_on {
-                let fresh: HashSet<String> = current.difference(&seen).cloned().collect();
-                if !fresh.is_empty() {
-                    match apply(&cfg, true, Some(&fresh)) {
-                        Ok((n, _)) if n > 0 => println!("new light connected -> light on"),
-                        Ok(_) => {}
-                        Err(e) => eprintln!("new light connected, but turning it on failed: {e}"),
-                    }
-                }
-            }
-            seen = current;
-        }
-
-        std::thread::sleep(interval);
+    let mut source_ctx = CFRunLoopSourceContext::new(state_ptr, on_camera_event);
+    let source = unsafe { CFRunLoopSourceCreate(null(), 0, &mut source_ctx) };
+    if source.is_null() {
+        unsafe { CFRelease(run_loop) };
+        bail!("CFRunLoopSourceCreate returned null");
     }
+
+    let mode = unsafe { kCFRunLoopDefaultMode };
+    unsafe { CFRunLoopAddSource(run_loop, source, mode) };
+
+    let camera_watcher = match CameraWatcher::new(run_loop, source) {
+        Ok(w) => w,
+        Err(e) => {
+            unsafe {
+                CFRunLoopRemoveSource(run_loop, source, mode);
+                CFRunLoopSourceInvalidate(source);
+                CFRelease(source);
+                CFRelease(run_loop);
+            }
+            return Err(e);
+        }
+    };
+    state.camera_watcher = Some(camera_watcher);
+
+    let mut hid_mgr = match HidManager::new_unopened() {
+        Ok(m) => m,
+        Err(e) => {
+            drop(state.camera_watcher.take());
+            unsafe {
+                CFRunLoopRemoveSource(run_loop, source, mode);
+                CFRunLoopSourceInvalidate(source);
+                CFRelease(source);
+                CFRelease(run_loop);
+            }
+            return Err(e);
+        }
+    };
+    hid_mgr.register_callbacks(on_light_matched, on_light_removed, state_ptr);
+    hid_mgr.schedule(run_loop, mode);
+
+    if let Err(e) = hid_mgr.open() {
+        hid_mgr.clear_callbacks();
+        hid_mgr.unschedule(run_loop, mode);
+        drop(hid_mgr);
+        drop(state.camera_watcher.take());
+        unsafe {
+            CFRunLoopRemoveSource(run_loop, source, mode);
+            CFRunLoopSourceInvalidate(source);
+            CFRelease(source);
+            CFRelease(run_loop);
+        }
+        return Err(e);
+    }
+
+    // Drain initial IOHIDManager matching callbacks before the first camera sync.
+    cf::autoreleasepool(|| {
+        loop {
+            let ret = unsafe { CFRunLoopRunInMode(mode, 0.05, 1) };
+            if ret == K_CF_RUN_LOOP_RUN_TIMED_OUT || ret == K_CF_RUN_LOOP_RUN_FINISHED {
+                break;
+            }
+        }
+        // Fallback snapshot in case callbacks hadn't fired yet.
+        for dev in hid_mgr.devices(state.cfg.serial.as_deref()) {
+            state.lights.entry(dev.raw_ptr()).or_insert(dev);
+        }
+        state.initializing = false;
+        state.sync_camera();
+    });
+
+    // Block indefinitely with zero polling until signalled by CMIO, IOKit, or SIGINT/SIGTERM.
+    unsafe { CFRunLoopRun() };
+
+    // Teardown in strict reverse order while `state` is still alive.
+    hid_mgr.clear_callbacks();
+    hid_mgr.unschedule(run_loop, mode);
+    drop(hid_mgr);
+    drop(state.camera_watcher.take());
+    unsafe {
+        CFRunLoopRemoveSource(run_loop, source, mode);
+        CFRunLoopSourceInvalidate(source);
+        CFRelease(source);
+        CFRelease(run_loop);
+    }
+    drop(state);
 
     println!("\nlitra-studio: stopped watching.");
+    let _ = std::io::stdout().flush();
     Ok(())
-}
-
-/// Open the lights fresh on each call so the watcher tolerates a light being
-/// unplugged and reconnected while running. Drives every connected light (or the
-/// one matching `cfg.serial`); with `only` set, restricts to those serials —
-/// used to sync just a light that was hot-plugged. Returns how many lights were
-/// driven and the serials among them (a light may not report a serial), so the
-/// caller can tell "nothing there yet" from "done" and track the connected set.
-fn apply(
-    cfg: &WatchConfig,
-    on: bool,
-    only: Option<&HashSet<String>>,
-) -> Result<(usize, HashSet<String>)> {
-    let litra = Litra::new()?;
-    let handles = light::open_all(&litra, cfg.serial.as_deref());
-    let mut count = 0usize;
-    let mut serials = HashSet::new();
-    for handle in &handles {
-        let sn = handle.serial_number().ok().flatten();
-        if let Some(only) = only {
-            match &sn {
-                Some(s) if only.contains(s) => {}
-                _ => continue,
-            }
-        }
-        handle.set_on(on)?;
-        if on {
-            if let Some(b) = cfg.brightness {
-                light::set_brightness_percent(handle, b)?;
-            }
-            if let Some(t) = cfg.temperature {
-                handle.set_temperature_in_kelvin(t)?;
-            }
-        }
-        count += 1;
-        if let Some(s) = sn {
-            serials.insert(s);
-        }
-    }
-    Ok((count, serials))
 }

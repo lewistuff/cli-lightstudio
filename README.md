@@ -4,9 +4,9 @@ A small macOS CLI to control a **Logitech Litra** light (Glow / Beam / Beam LX)
 and make it **follow your webcam** — the light turns on automatically when any
 camera starts a call or session, and off when it stops.
 
-Built in Rust on top of the [`litra`](https://crates.io/crates/litra) crate for
-HID control, with webcam detection via macOS **CoreMediaIO** (no admin rights,
-no log scraping).
+Built in Rust using direct macOS **IOKit** HID calls for the light and
+event-driven **CoreMediaIO** property listeners for webcam detection (no
+`litra`/`hidapi` crates, zero polling, explicit autorelease pool draining).
 
 ## Install
 
@@ -84,7 +84,7 @@ Useful flags:
 | `--camera <text>` | Only react to a camera whose name contains this text, e.g. `--camera acer`. Otherwise reacts to *any* camera. |
 | `--brightness <0-100>` | Brightness to set when the light comes on. |
 | `--temperature <K>` | Colour temperature to set when the light comes on. |
-| `--interval <ms>` | Poll interval (default 500). |
+| `--interval <ms>` | Accepted for compatibility; `watch` is now event-driven and ignores this flag. |
 | `--no-off` | Leave the light alone when the camera stops (don't auto-off). |
 
 If a call is already in progress when `watch` starts, it turns the light on
@@ -137,8 +137,9 @@ Logs go to `~/Library/Logs/litra-studio.log`.
 
 | File | Responsibility |
 |------|----------------|
+| `src/cf.rs` | Minimal CoreFoundation and Objective-C autorelease pool FFI helpers. |
 | `src/cli.rs` | Command-line surface (clap). |
-| `src/light.rs` | Selecting and driving the Litra via the `litra` crate. |
-| `src/camera.rs` | CoreMediaIO FFI: enumerate cameras, is-any-running. |
-| `src/watch.rs` | The poll loop tying camera state to the light. |
+| `src/light.rs` | Direct IOKit HID driver for Logitech Litra lights. |
+| `src/camera.rs` | CoreMediaIO FFI: enumerate cameras, is-any-running, property listeners. |
+| `src/watch.rs` | Event-driven `CFRunLoop` watcher tying camera & hot-plug events to lights. |
 | `src/service.rs` | Install/remove the launchd LaunchAgent. |

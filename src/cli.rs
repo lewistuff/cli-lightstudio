@@ -65,9 +65,10 @@ pub struct WatchArgs {
     /// Color temperature in Kelvin to set when the light turns on
     #[arg(long)]
     pub temperature: Option<u16>,
-    /// Poll interval in milliseconds
-    #[arg(long, default_value_t = 500)]
-    pub interval: u64,
+    /// Accepted for compatibility; `watch` is event-driven and ignores this flag
+    #[arg(long)]
+    #[allow(dead_code)]
+    pub interval: Option<u64>,
     /// Leave the light untouched when the camera turns off (don't auto-off)
     #[arg(long)]
     pub no_off: bool,
